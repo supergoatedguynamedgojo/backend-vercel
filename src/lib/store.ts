@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import type { PgExecutor, PgQueryClient } from './supabase.js';
 import type { MigrationSnapshot, MigrationSummary } from './migration.js';
 import {
@@ -161,15 +160,8 @@ export interface PresetDoc {
   created_at: string;
 }
 
-export interface RateLimitResult {
-  allowed: boolean;
-  remaining: number;
-  retryAfterSeconds: number;
-}
-
 export interface StockShocksStore {
   ensureInitialized(): Promise<void>;
-  checkRateLimit(key: string, maxRequests: number, windowSeconds: number): Promise<RateLimitResult>;
   getMarketState(): Promise<MarketStateDoc>;
   finalizeExpiredRoundIfNeeded(): Promise<boolean>;
   updateTimer(input: {
@@ -733,9 +725,6 @@ function adjustBalance(current: number, mode: 'add' | 'subtract' | 'set', amount
   return roundCurrency(amount);
 }
 
-function hashRateKey(key: string): string {
-  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 40);
-}
 
 function toMoney(val: unknown): number {
   const n = Number(val ?? 0);
@@ -1000,7 +989,6 @@ export function isMissingTableError(err: unknown): boolean {
 export function createSupabaseStore(rawExecutor: PgExecutor): StockShocksStore {
   let initPromise: Promise<void> | null = null;
   let recoveryPromise: Promise<void> | null = null;
-  let lastRatePruneAt = 0;
   let warmMarketState: { doc: MarketStateDoc; expiresAt: number } | null = null;
 
   let sharedMarketCache: {
@@ -1356,38 +1344,6 @@ export function createSupabaseStore(rawExecutor: PgExecutor): StockShocksStore {
   return {
     async ensureInitialized() {
       return runStaticSchemaInit();
-    },
-
-    async checkRateLimit(key, maxRequests, windowSeconds) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const resetAt = nowSec + windowSeconds;
-      const hashedKey = hashRateKey(key);
-      const res = await executor.query<{ hits: number | string; reset_at: number | string }>(
-        `INSERT INTO rate_limits (rate_key, hits, reset_at)
-         VALUES ($1, 1, $2::bigint)
-         ON CONFLICT (rate_key) DO UPDATE SET
-           hits = CASE WHEN rate_limits.reset_at <= $3::bigint THEN 1 ELSE rate_limits.hits + 1 END,
-           reset_at = CASE WHEN rate_limits.reset_at <= $3::bigint THEN $2::bigint ELSE rate_limits.reset_at END
-         RETURNING hits, reset_at`,
-        [hashedKey, resetAt, nowSec]
-      );
-
-      if (nowSec - lastRatePruneAt >= 60) {
-        lastRatePruneAt = nowSec;
-        void executor
-          .query('DELETE FROM rate_limits WHERE reset_at <= $1::bigint', [nowSec])
-          .catch(() => {});
-      }
-
-      const row = res.rows[0];
-      const hits = Number(row?.hits ?? 1);
-      const effectiveReset = Number(row?.reset_at ?? resetAt);
-      const allowed = hits <= maxRequests;
-      return {
-        allowed,
-        remaining: Math.max(0, maxRequests - hits),
-        retryAfterSeconds: Math.max(1, effectiveReset - nowSec),
-      };
     },
 
     async getMarketState() {
@@ -3829,7 +3785,6 @@ export function createMemoryStore(): StockShocksStore {
   const holdings = new Map<string, HoldingRecord>();
   const snapshots = new Map<string, RoundSnapshotDoc>();
   const trades: TradeRecord[] = [];
-  const rateLimits = new Map<string, { hits: number; reset_at: number }>();
 
   const counters = { teams: 0, admins: 0, rounds: 1, companies: 0, presets: 0, trades: 0 };
   const syncVersions: SyncVersionsDoc = {
@@ -3924,28 +3879,6 @@ export function createMemoryStore(): StockShocksStore {
         });
       }
       initialized = true;
-    },
-
-    async checkRateLimit(key, maxRequests, windowSeconds) {
-      const now = Math.floor(Date.now() / 1000);
-      const cur = rateLimits.get(key);
-      if (!cur || cur.reset_at <= now) {
-        rateLimits.set(key, { hits: 1, reset_at: now + windowSeconds });
-        return { allowed: true, remaining: Math.max(0, maxRequests - 1), retryAfterSeconds: 0 };
-      }
-      if (cur.hits >= maxRequests) {
-        return {
-          allowed: false,
-          remaining: 0,
-          retryAfterSeconds: Math.max(1, cur.reset_at - now),
-        };
-      }
-      cur.hits += 1;
-      return {
-        allowed: true,
-        remaining: Math.max(0, maxRequests - cur.hits),
-        retryAfterSeconds: 0,
-      };
     },
 
     async getMarketState() {

@@ -27,6 +27,13 @@ import {
   type TeamDoc,
 } from "./lib/store.js";
 import { roundCurrency, type MarketStatus } from "./lib/trading.js";
+import {
+  formatServerTiming,
+  nowMs,
+  recordRequestObservability,
+  runWithRequestTiming,
+  trackVercelEvent,
+} from "./lib/timing.js";
 
 export interface VercelAppOptions {
   store?: StockShocksStore;
@@ -88,332 +95,9 @@ const tradeSchema = z
   })
   .strict();
 
-const adminBootstrapSchema = z
-  .object({
-    username: z
-      .string()
-      .trim()
-      .min(3)
-      .max(32)
-      .regex(/^[a-zA-Z0-9_-]+$/),
-    password: z.string().min(8).max(128),
-  })
-  .strict();
-
-const adminLoginSchema = z
-  .object({
-    username: z
-      .string()
-      .trim()
-      .min(2)
-      .max(32)
-      .regex(/^[a-zA-Z0-9_-]+$/),
-    password: z.string().min(1).max(128),
-  })
-  .strict();
-
-const durationSecondsSchema = z
-  .number()
-  .int()
-  .min(10)
-  .max(86_400)
-  .nullable()
-  .optional();
-
-const marketUpdateSchema = z
-  .object({
-    status: z.enum(["OPEN", "CLOSED"]),
-    announcement: z.string().max(240).optional(),
-    duration_seconds: durationSecondsSchema,
-  })
-  .strict();
-
-const timerUpdateSchema = z
-  .object({
-    action: z.enum(["set", "extend", "clear"]),
-    seconds: z.number().int().min(-3600).max(86_400).optional(),
-    open_market: z.boolean().optional(),
-  })
-  .strict();
-
-const createRoundSchema = z
-  .object({
-    title: z.string().trim().min(2).max(80).optional(),
-    preset_name: z.string().trim().min(1).max(80).optional(),
-    announcement: z.string().max(240).optional(),
-    prices: z
-      .record(z.string().regex(/^\d+$/), z.number().positive().max(1_000_000))
-      .optional(),
-    open_immediately: z.boolean().optional(),
-    duration_seconds: durationSecondsSchema,
-  })
-  .strict();
-
-const activateRoundSchema = z
-  .object({
-    open_immediately: z.boolean().optional(),
-    duration_seconds: durationSecondsSchema,
-  })
-  .strict();
-
-const resetRoundsSchema = z
-  .object({
-    reset_portfolios: z.boolean().optional(),
-    open_immediately: z.boolean().optional(),
-    prices: z
-      .record(z.string().regex(/^\d+$/), z.number().positive().max(1_000_000))
-      .optional(),
-    duration_seconds: durationSecondsSchema,
-  })
-  .strict();
-
-const bulkPricesSchema = z
-  .object({
-    prices: z.record(
-      z.string().regex(/^\d+$/),
-      z.number().positive().max(1_000_000),
-    ),
-    preset_name: z.string().trim().min(1).max(80).optional(),
-    open_market: z.boolean().optional(),
-    duration_seconds: durationSecondsSchema,
-  })
-  .strict();
-
-const companyCreateSchema = z
-  .object({
-    ticker: z
-      .string()
-      .trim()
-      .min(1)
-      .max(10)
-      .regex(/^[A-Za-z0-9.-]+$/),
-    name: z.string().trim().min(2).max(80),
-    sector: z.string().trim().min(2).max(40),
-    current_price: z.number().positive().max(1_000_000),
-  })
-  .strict();
-
-const companyBulkImportSchema = z
-  .object({
-    companies: z
-      .array(
-        z
-          .object({
-            ticker: z
-              .string()
-              .trim()
-              .min(1)
-              .max(10)
-              .regex(/^[A-Za-z0-9.-]+$/),
-            name: z.string().trim().min(2).max(80),
-            sector: z.string().trim().min(2).max(40),
-            current_price: z.number().positive().max(1_000_000),
-            is_active: z.boolean().optional(),
-          })
-          .strict(),
-      )
-      .min(1)
-      .max(100),
-    update_existing: z.boolean().optional().default(false),
-  })
-  .strict();
-
-const companyUpdateSchema = z
-  .object({
-    ticker: z
-      .string()
-      .trim()
-      .min(1)
-      .max(10)
-      .regex(/^[A-Za-z0-9.-]+$/)
-      .optional(),
-    name: z.string().trim().min(2).max(80).optional(),
-    sector: z.string().trim().min(2).max(40).optional(),
-    current_price: z.number().positive().max(1_000_000).optional(),
-    is_active: z.boolean().optional(),
-  })
-  .strict();
-
-const presetCreateSchema = z
-  .object({
-    name: z.string().trim().min(2).max(60),
-    description: z.string().trim().max(200).optional(),
-    prices: z.record(
-      z.string().regex(/^\d+$/),
-      z.number().positive().max(1_000_000),
-    ),
-  })
-  .strict();
-
-const presetUpdateSchema = z
-  .object({
-    name: z.string().trim().min(2).max(60).optional(),
-    description: z.string().trim().max(200).optional(),
-    prices: z
-      .record(z.string().regex(/^\d+$/), z.number().positive().max(1_000_000))
-      .optional(),
-  })
-  .strict();
-
-const createTeamSchema = z
-  .object({
-    team_code: z
-      .string()
-      .trim()
-      .min(2)
-      .max(24)
-      .regex(/^[A-Za-z0-9_-]+$/),
-    name: z.string().trim().min(2).max(60),
-    password: z.string().min(6).max(128),
-    starting_fund: z.number().min(0).max(10_000_000).optional(),
-  })
-  .strict();
-
-const bulkCreateTeamsSchema = z
-  .object({
-    teams: z
-      .array(
-        z
-          .object({
-            team_code: z
-              .string()
-              .trim()
-              .min(2)
-              .max(24)
-              .regex(/^[A-Za-z0-9_-]+$/),
-            name: z.string().trim().min(2).max(60),
-            starting_fund: z.number().min(0).max(10_000_000).optional(),
-            password: z
-              .string()
-              .min(6)
-              .max(128)
-              .refine(
-                (val) => val.trim().length >= 6,
-                "Password must contain at least 6 non-whitespace characters.",
-              )
-              .optional(),
-          })
-          .strict(),
-      )
-      .min(1)
-      .max(100),
-    password_length: z.number().int().min(8).max(24).optional().default(10),
-    default_password: z
-      .string()
-      .min(6)
-      .max(128)
-      .refine(
-        (val) => val.trim().length >= 6,
-        "Default password must contain at least 6 non-whitespace characters.",
-      )
-      .optional(),
-    skip_duplicates: z.boolean().optional().default(true),
-  })
-  .strict();
-
-const bulkFundsSchema = z
-  .object({
-    team_ids: z.array(z.number().int().positive()).min(1).max(500).optional(),
-    all: z.boolean().optional(),
-    mode: z.enum(["add", "subtract", "set"]),
-    amount: z.number().finite().min(0).max(100_000_000),
-    also_update_starting: z.boolean().optional().default(false),
-  })
-  .strict();
-
-const bulkLogoutSchema = z
-  .object({
-    team_ids: z.array(z.number().int().positive()).min(1).max(500).optional(),
-    all: z.boolean().optional(),
-  })
-  .strict();
-
-const bulkResetPasswordsSchema = z
-  .object({
-    team_ids: z.array(z.number().int().positive()).min(1).max(100),
-    password_length: z.number().int().min(8).max(24).optional().default(10),
-  })
-  .strict();
-
-const bulkDeleteTeamsSchema = z
-  .object({
-    team_ids: z.array(z.number().int().positive()).min(1).max(500).optional(),
-    all: z.boolean().optional(),
-  })
-  .strict()
-  .refine(
-    (v) =>
-      (v.all === true && v.team_ids === undefined) ||
-      (!v.all && v.team_ids !== undefined && v.team_ids.length > 0),
-    {
-      message: "Provide either team_ids or all: true (not both).",
-    }
-  );
-
-const updateFundsSchema = z
-  .object({
-    cash_balance: z.number().min(0).max(100_000_000),
-    starting_fund: z.number().min(0).max(100_000_000).optional(),
-  })
-  .strict();
-
-const globalFundSchema = z
-  .object({
-    starting_fund: z.number().min(0).max(100_000_000),
-    reset_cash_to_starting: z.boolean().optional(),
-  })
-  .strict();
-
-const resetPasswordSchema = z
-  .object({
-    new_password: z.string().min(6).max(128),
-  })
-  .strict();
-
-const createModeratorSchema = z
-  .object({
-    username: z
-      .string()
-      .trim()
-      .min(3)
-      .max(32)
-      .regex(/^[a-zA-Z0-9_-]+$/),
-    password: z.string().min(8).max(128),
-  })
-  .strict();
-
-const quietModeAdminSchema = z
-  .object({
-    action: z.enum(["start", "extend", "update", "regenerate", "stop"]),
-    duration_seconds: z.number().int().min(-3600).max(86_400).optional(),
-    message: z.string().trim().max(300).optional(),
-  })
-  .strict();
-
-const broadcastAdminSchema = z
-  .object({
-    action: z.enum(["start", "extend", "update", "stop"]),
-    duration_seconds: z.number().int().min(-3600).max(86_400).nullable().optional(),
-    message: z.string().max(300).optional(),
-  })
-  .strict();
-
 const quietOverrideSchema = z
   .object({
     code: z.string().trim().min(4).max(32),
-  })
-  .strict();
-
-const adminTradesQuerySchema = z
-  .object({
-    limit: z.coerce.number().int().min(1).max(200).optional(),
-    offset: z.coerce.number().int().min(0).max(1_000_000).optional(),
-    round_number: z.coerce.number().int().min(1).max(10_000).optional(),
-    round_id: z.coerce.number().int().min(1).max(1_000_000).optional(),
-    side: z.enum(["BUY", "SELL"]).optional(),
-    company_id: z.coerce.number().int().min(1).max(1_000_000).optional(),
-    min_value: z.coerce.number().finite().min(0).max(1_000_000_000).optional(),
-    search: z.string().trim().max(80).optional(),
   })
   .strict();
 
@@ -438,24 +122,6 @@ function parseBooleanEnv(value: unknown): boolean {
   );
 }
 
-const VALID_IP_RE = /^[a-fA-F0-9:.]{2,64}$/;
-
-function sanitizeClientIp(raw: string): string {
-  const trimmed = raw.trim();
-  if (VALID_IP_RE.test(trimmed)) return trimmed;
-  return `hdr-${computeEtag(trimmed).slice(3, -1).replace(/"/g, "")}`;
-}
-
-function getClientIp(c: Context): string {
-  const realIp = c.req.header("x-real-ip");
-  if (realIp && realIp.trim()) return sanitizeClientIp(realIp);
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return sanitizeClientIp(first);
-  }
-  return "local-client";
-}
 
 function extractBearerToken(c: Context): string | null {
   const auth = c.req.header("authorization");
@@ -693,30 +359,12 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     staleUntil: number;
     marketState: Awaited<ReturnType<StockShocksStore["getMarketState"]>>;
   } | null = null;
-  const hotRateLimits = new Map<string, { hits: number; resetAt: number }>();
-  const checkHotMemoryLimit = (
-    key: string,
-    maxRequests: number,
-    windowSeconds: number,
-  ): { allowed: boolean; retryAfterSeconds: number } => {
-    const now = Math.floor(Date.now() / 1000);
-    const existing = hotRateLimits.get(key);
-    if (!existing || existing.resetAt <= now) {
-      if (hotRateLimits.size >= 2000) {
-        const oldest = hotRateLimits.keys().next().value;
-        if (oldest !== undefined) hotRateLimits.delete(oldest);
-      }
-      hotRateLimits.set(key, { hits: 1, resetAt: now + windowSeconds });
-      return { allowed: true, retryAfterSeconds: 0 };
+  let adminSchemasPromise: Promise<typeof import("./lib/admin-schemas.js")> | undefined;
+  const loadAdminSchemas = () => {
+    if (!adminSchemasPromise) {
+      adminSchemasPromise = import("./lib/admin-schemas.js");
     }
-    existing.hits += 1;
-    if (existing.hits > maxRequests) {
-      return {
-        allowed: false,
-        retryAfterSeconds: Math.max(1, existing.resetAt - now),
-      };
-    }
-    return { allowed: true, retryAfterSeconds: 0 };
+    return adminSchemasPromise;
   };
   const invalidateMarketCaches = () => {
     publicMarketCache = null;
@@ -782,8 +430,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       "Content-Security-Policy",
       "default-src 'none'; frame-ancestors 'none'",
     );
-    c.header("Cache-Control", "no-store, no-cache, must-revalidate, private");
-    c.header("Pragma", "no-cache");
+    if (!c.res?.headers?.get("cache-control")) {
+      c.header("Cache-Control", "no-store, no-cache, must-revalidate, private");
+      c.header("Pragma", "no-cache");
+    }
     if (isSecureRequest(c)) {
       c.header(
         "Strict-Transport-Security",
@@ -814,7 +464,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       "Access-Control-Allow-Headers",
       "Content-Type, Authorization, If-None-Match, X-Requested-With, X-Quiet-Override",
     );
-    c.header("Access-Control-Expose-Headers", "ETag, Retry-After");
+    c.header("Access-Control-Expose-Headers", "ETag, Retry-After, Server-Timing");
     c.header("Access-Control-Max-Age", "600");
 
     if (c.req.method === "OPTIONS") {
@@ -822,19 +472,30 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       return c.body(null, 204);
     }
 
-    const isHealthPath =
-      c.req.path === "/" ||
-      c.req.path === "/api/health" ||
-      c.req.path === "/favicon.ico";
-    if (!isHealthPath) {
-      await ensureStoreInitialized();
-    }
+    const reqStart = nowMs();
+    return runWithRequestTiming(async (timingMetrics) => {
+      const isHealthPath =
+        c.req.path === "/" ||
+        c.req.path === "/api/health" ||
+        c.req.path === "/favicon.ico";
+      if (!isHealthPath) {
+        await ensureStoreInitialized();
+      }
 
-    try {
-      await next();
-    } finally {
-      applySecurityHeaders(c);
-    }
+      try {
+        await next();
+      } finally {
+        const totalMs = nowMs() - reqStart;
+        applySecurityHeaders(c);
+        c.header("Server-Timing", formatServerTiming(totalMs, timingMetrics));
+        recordRequestObservability(
+          c.req.routePath || c.req.path,
+          c.res?.status ?? 200,
+          totalMs,
+          timingMetrics,
+        );
+      }
+    });
   });
 
   app.onError(async (err, c) => {
@@ -899,20 +560,6 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   app.get("/favicon.ico", (c) => c.body(null, 204));
 
   app.post("/api/quiet/override", async (c) => {
-    const ip = getClientIp(c);
-    const limit = await resolveStore().checkRateLimit(
-      `quiet:override:${ip}`,
-      6,
-      60,
-    );
-    if (!limit.allowed) {
-      c.header("Retry-After", String(limit.retryAfterSeconds));
-      return c.json(
-        { error: "Too many override attempts. Please wait a minute." },
-        429,
-      );
-    }
-
     const bodyRes = await readSafeJson(c);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
@@ -1002,7 +649,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
         }
         const refreshedNow = Date.now();
         publicMarketCache = {
-          expiresAt: refreshedNow + 4_000,
+          expiresAt: refreshedNow + 2_000,
           staleUntil: refreshedNow + 30_000,
           marketState,
         };
@@ -1029,6 +676,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     );
     const ifNoneMatch = c.req.header("if-none-match");
     c.header("ETag", etag);
+    c.header("Cache-Control", "public, s-maxage=2");
     if (ifNoneMatch && ifNoneMatch.trim() === etag) {
       return c.body(null, 304);
     }
@@ -1046,22 +694,13 @@ export function createVercelApp(options: VercelAppOptions = {}) {
 
   app.post("/api/auth/login", async (c) => {
     const store = resolveStore();
-    let syncVersions = await store.getSyncVersions();
-    const quietResp = maybeBuildQuietModeResponse(c, syncVersions, getSecret());
-    if (quietResp) return quietResp;
-
-    const ip = getClientIp(c);
-    const [ipLimit, bodyRes] = await Promise.all([
-      store.checkRateLimit(`login:ip:${ip}`, 15, 60),
+    const [syncVersionsInitial, bodyRes] = await Promise.all([
+      store.getSyncVersions(),
       readSafeJson(c),
     ]);
-    if (!ipLimit.allowed) {
-      c.header("Retry-After", String(ipLimit.retryAfterSeconds));
-      return c.json(
-        { error: "Too many login attempts. Please wait briefly." },
-        429,
-      );
-    }
+    let syncVersions = syncVersionsInitial;
+    const quietResp = maybeBuildQuietModeResponse(c, syncVersions, getSecret());
+    if (quietResp) return quietResp;
 
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
@@ -1073,17 +712,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     }
 
     const teamCode = parsed.data.team_code.toUpperCase();
-    const [codeLimit, team] = await Promise.all([
-      store.checkRateLimit(`login:code:${teamCode}`, 8, 60),
-      store.getTeamByCode(teamCode),
-    ]);
-    if (!codeLimit.allowed) {
-      c.header("Retry-After", String(codeLimit.retryAfterSeconds));
-      return c.json(
-        { error: "Too many login attempts for this Team ID." },
-        429,
-      );
-    }
+    const team = await store.getTeamByCode(teamCode);
 
     if (!team) {
       await verifyDummyPassword(parsed.data.password);
@@ -1128,6 +757,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
 
     setSessionCookie(c, TEAM_SESSION_COOKIE, token);
     c.header("ETag", etag);
+    trackVercelEvent(c, "team_login", { team_code: team.team_code });
     return c.json({ token, ...state, server_time: new Date().toISOString() });
   });
 
@@ -1355,23 +985,6 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   app.post("/api/trade", requireTeamAuth, async (c) => {
     const team = c.get("team")!;
     const marketVer = c.get("marketVer") ?? 1;
-    const ip = getClientIp(c);
-
-    // Memory rate limit on hot trade endpoint avoids 2 DB reads + 2 writes per trade
-    const teamLimit = checkHotMemoryLimit(`trade:team:${team.id}`, 30, 60);
-    const ipLimit = checkHotMemoryLimit(`trade:ip:${ip}`, 60, 60);
-
-    if (!teamLimit.allowed || !ipLimit.allowed) {
-      const retry = Math.max(
-        teamLimit.retryAfterSeconds,
-        ipLimit.retryAfterSeconds,
-      );
-      c.header("Retry-After", String(retry));
-      return c.json(
-        { error: "Trade rate limit exceeded. Slow down briefly." },
-        429,
-      );
-    }
 
     const bodyRes = await readSafeJson(c);
     if (!bodyRes.ok) {
@@ -1421,6 +1034,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     setBoundedCache(participantCache, team.id, { etag, payload: state }, 300);
 
     c.header("ETag", etag);
+    trackVercelEvent(c, "trade_executed", {
+      side: parsed.data.side,
+      shares: parsed.data.shares,
+    });
     return c.json({
       trade_executed: result.trade_executed,
       ...state,
@@ -1438,16 +1055,6 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/bootstrap", async (c) => {
-    const ip = getClientIp(c);
-    const limit = await resolveStore().checkRateLimit(
-      `admin:bootstrap:${ip}`,
-      10,
-      60,
-    );
-    if (!limit.allowed) {
-      return c.json({ error: "Too many bootstrap attempts." }, 429);
-    }
-
     if (getSuperAdminPass().length > 0) {
       return c.json(
         {
@@ -1466,7 +1073,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       );
     }
 
-    const bodyRes = await readSafeJson(c);
+    const [{ adminBootstrapSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1525,18 +1135,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/login", async (c) => {
-    const ip = getClientIp(c);
-    const [limit, bodyRes] = await Promise.all([
-      resolveStore().checkRateLimit(`admin:login:${ip}`, 10, 60),
+    const [{ adminLoginSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
       readSafeJson(c),
     ]);
-    if (!limit.allowed) {
-      c.header("Retry-After", String(limit.retryAfterSeconds));
-      return c.json(
-        { error: "Too many admin login attempts. Please wait." },
-        429,
-      );
-    }
 
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
@@ -1596,6 +1198,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
         getSecret(),
       );
       setSessionCookie(c, ADMIN_SESSION_COOKIE, token);
+      trackVercelEvent(c, "admin_login", { role: admin.role });
       return c.json({
         token,
         admin: { id: admin.id, username: admin.username, role: admin.role },
@@ -1624,6 +1227,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     );
 
     setSessionCookie(c, ADMIN_SESSION_COOKIE, token);
+    trackVercelEvent(c, "admin_login", { role: admin.role });
     return c.json({
       token,
       admin: { id: admin.id, username: admin.username, role: admin.role },
@@ -1817,7 +1421,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/timer", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ timerUpdateSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1842,7 +1449,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/quiet-mode", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ quietModeAdminSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1872,7 +1482,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/broadcast", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ broadcastAdminSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1902,7 +1515,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/rounds", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c, true);
+    const [{ createRoundSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c, true),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1932,7 +1548,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/rounds/reset", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c, true);
+    const [{ resetRoundsSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c, true),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1965,7 +1584,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       return c.json({ error: "Invalid round ID." }, 400);
     }
 
-    const bodyRes = await readSafeJson(c, true);
+    const [{ activateRoundSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c, true),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2000,7 +1622,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/market", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ marketUpdateSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2028,7 +1653,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/prices/bulk", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ bulkPricesSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2045,7 +1673,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/admin/presets", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ presetCreateSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2073,7 +1704,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     if (!Number.isInteger(id) || id <= 0) {
       return c.json({ error: "Invalid preset ID." }, 400);
     }
-    const bodyRes = await readSafeJson(c);
+    const [{ presetUpdateSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2125,7 +1759,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/companies/bulk",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const bodyRes = await readSafeJson(c, false, 256_000);
+      const [{ companyBulkImportSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c, false, 256_000),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2153,7 +1790,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/companies",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const bodyRes = await readSafeJson(c);
+      const [{ companyCreateSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2193,7 +1833,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       if (!Number.isInteger(id) || id <= 0) {
         return c.json({ error: "Invalid company ID." }, 400);
       }
-      const bodyRes = await readSafeJson(c);
+      const [{ companyUpdateSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2240,7 +1883,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   );
 
   app.post("/api/admin/teams", requireAdminAuth("SUPER_ADMIN"), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ createTeamSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2279,7 +1925,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       if (!Number.isInteger(id) || id <= 0) {
         return c.json({ error: "Invalid team ID." }, 400);
       }
-      const bodyRes = await readSafeJson(c);
+      const [{ updateFundsSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2310,7 +1959,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/teams/global-fund",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const bodyRes = await readSafeJson(c);
+      const [{ globalFundSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2332,21 +1984,11 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/teams/bulk",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const admin = c.get("admin")!;
       const store = resolveStore();
-      const limit = await store.checkRateLimit(
-        `bulk:teams:${admin.id}`,
-        20,
-        60,
-      );
-      if (!limit.allowed) {
-        c.header("Retry-After", String(limit.retryAfterSeconds));
-        return c.json(
-          { error: "Too many bulk creation requests. Please wait briefly." },
-          429,
-        );
-      }
-      const bodyRes = await readSafeJson(c, false, 256_000);
+      const [{ bulkCreateTeamsSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c, false, 256_000),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2416,7 +2058,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/teams/bulk-funds",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const bodyRes = await readSafeJson(c);
+      const [{ bulkFundsSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2455,7 +2100,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   );
 
   app.post("/api/admin/teams/bulk-logout", requireAdminAuth(), async (c) => {
-    const bodyRes = await readSafeJson(c);
+    const [{ bulkLogoutSchema }, bodyRes] = await Promise.all([
+      loadAdminSchemas(),
+      readSafeJson(c),
+    ]);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2492,21 +2140,11 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/teams/bulk-reset-passwords",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const admin = c.get("admin")!;
       const store = resolveStore();
-      const limit = await store.checkRateLimit(
-        `bulk:reset:${admin.id}`,
-        20,
-        60,
-      );
-      if (!limit.allowed) {
-        c.header("Retry-After", String(limit.retryAfterSeconds));
-        return c.json(
-          { error: "Too many bulk password resets. Please wait briefly." },
-          429,
-        );
-      }
-      const bodyRes = await readSafeJson(c);
+      const [{ bulkResetPasswordsSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2546,6 +2184,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     for (const [k, v] of Object.entries(c.req.query())) {
       rawQuery[k] = v === "" ? undefined : v;
     }
+    const { adminTradesQuerySchema } = await loadAdminSchemas();
     const parsed = adminTradesQuerySchema.safeParse(rawQuery);
     if (!parsed.success) {
       return c.json(
@@ -2570,21 +2209,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.get("/api/admin/trades/export", requireAdminAuth(), async (c) => {
-    const admin = c.get("admin")!;
-    const store = resolveStore();
-    const limit = await store.checkRateLimit(
-      `trades:export:${admin.id}`,
-      15,
-      60,
-    );
-    if (!limit.allowed) {
-      c.header("Retry-After", String(limit.retryAfterSeconds));
-      return c.json(
-        { error: "Too many trade exports. Please wait briefly." },
-        429,
-      );
-    }
-    const res = await store.exportAllTrades(50_000);
+    const res = await resolveStore().exportAllTrades(50_000);
     return c.json({
       exported_at: new Date().toISOString(),
       total: res.trades.length,
@@ -2601,7 +2226,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       if (!Number.isInteger(id) || id <= 0) {
         return c.json({ error: "Invalid team ID." }, 400);
       }
-      const bodyRes = await readSafeJson(c);
+      const [{ resetPasswordSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2666,7 +2294,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
           403,
         );
       }
-      const bodyRes = await readSafeJson(c);
+      const [{ bulkDeleteTeamsSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2695,7 +2326,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/moderators",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const bodyRes = await readSafeJson(c);
+      const [{ createModeratorSchema }, bodyRes] = await Promise.all([
+        loadAdminSchemas(),
+        readSafeJson(c),
+      ]);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
@@ -2753,21 +2387,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/migrate/export",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const admin = c.get("admin")!;
-      const store = resolveStore();
-      const limit = await store.checkRateLimit(
-        `migrate:export:${admin.id}`,
-        10,
-        60,
-      );
-      if (!limit.allowed) {
-        c.header("Retry-After", String(limit.retryAfterSeconds));
-        return c.json(
-          { error: "Too many snapshot exports. Please wait briefly." },
-          429,
-        );
-      }
-      const snapshot = await store.exportSnapshot();
+      const snapshot = await resolveStore().exportSnapshot();
       const stamp = snapshot.exported_at.replace(/[:.]/g, "-");
       c.header(
         "Content-Disposition",
@@ -2781,21 +2401,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     "/api/admin/migrate/import",
     requireAdminAuth("SUPER_ADMIN"),
     async (c) => {
-      const admin = c.get("admin")!;
       const store = resolveStore();
-      const limit = await store.checkRateLimit(
-        `migrate:import:${admin.id}`,
-        5,
-        60,
-      );
-      if (!limit.allowed) {
-        c.header("Retry-After", String(limit.retryAfterSeconds));
-        return c.json(
-          { error: "Too many snapshot imports. Please wait briefly." },
-          429,
-        );
-      }
-
       const bodyRes = await readSafeJson(c, false, MAX_MIGRATION_IMPORT_BYTES);
       if (!bodyRes.ok) {
         return c.json({ error: bodyRes.error }, bodyRes.status);

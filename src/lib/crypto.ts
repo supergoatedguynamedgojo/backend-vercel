@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { addHashTiming, nowMs } from './timing.js';
 
 export interface SessionTokenPayload {
   sub: number;
@@ -9,9 +10,12 @@ export interface SessionTokenPayload {
   exp: number;
 }
 
+const PBKDF2_ITERATIONS = 100000;
 let fallbackSecretHex: string | null = null;
 const DUMMY_SCRYPT_HASH =
   'scrypt$16384$8$1$00112233445566778899aabbccddeeff$' + '00'.repeat(32);
+const DUMMY_PBKDF2_HASH =
+  `pbkdf2_sha256$${PBKDF2_ITERATIONS}$00112233445566778899aabbccddeeff$` + '00'.repeat(32);
 
 export function resolveSessionSecret(configuredSecret?: string): string {
   if (configuredSecret && configuredSecret.trim().length >= 16) {
@@ -63,7 +67,6 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
 }
 
 const HEX_RE = /^[0-9a-f]+$/i;
-const PBKDF2_ITERATIONS = 100000;
 
 function isValidHex(value: string, minBytes: number, maxBytes: number): boolean {
   return (
@@ -75,8 +78,10 @@ function isValidHex(value: string, minBytes: number, maxBytes: number): boolean 
 }
 
 function scryptDerive(password: string, salt: Buffer, n = 16384, r = 8, p = 1): Promise<Buffer> {
+  const t0 = nowMs();
   return new Promise((resolve, reject) => {
     crypto.scrypt(password, salt, 32, { N: n, r, p }, (err, derivedKey) => {
+      addHashTiming(nowMs() - t0);
       if (err) reject(err);
       else resolve(derivedKey);
     });
@@ -84,18 +89,24 @@ function scryptDerive(password: string, salt: Buffer, n = 16384, r = 8, p = 1): 
 }
 
 function pbkdf2Derive(password: string, salt: Buffer, iterations = PBKDF2_ITERATIONS): Promise<Buffer> {
+  const t0 = nowMs();
   return new Promise((resolve, reject) => {
     crypto.pbkdf2(password, salt, iterations, 32, 'sha256', (err, derivedKey) => {
+      addHashTiming(nowMs() - t0);
       if (err) reject(err);
       else resolve(derivedKey);
     });
   });
 }
 
+export function getActivePasswordHashAlgo(): 'scrypt' | 'pbkdf2_sha256' {
+  const algo = (process.env.PASSWORD_HASH_ALGO ?? 'scrypt').trim().toLowerCase();
+  return algo === 'pbkdf2' || algo === 'pbkdf2_sha256' ? 'pbkdf2_sha256' : 'scrypt';
+}
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const algo = (process.env.PASSWORD_HASH_ALGO ?? 'scrypt').trim().toLowerCase();
-  if (algo === 'pbkdf2' || algo === 'pbkdf2_sha256') {
+  if (getActivePasswordHashAlgo() === 'pbkdf2_sha256') {
     const derived = await pbkdf2Derive(password, salt, PBKDF2_ITERATIONS);
     return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${salt.toString('hex')}$${derived.toString('hex')}`;
   }
@@ -148,7 +159,9 @@ export async function verifyPassword(password: string, storedHash: string): Prom
 }
 
 export async function verifyDummyPassword(password: string): Promise<void> {
-  await verifyPassword(password, DUMMY_SCRYPT_HASH);
+  const dummyHash =
+    getActivePasswordHashAlgo() === 'pbkdf2_sha256' ? DUMMY_PBKDF2_HASH : DUMMY_SCRYPT_HASH;
+  await verifyPassword(password, dummyHash);
 }
 
 export function signSessionToken(

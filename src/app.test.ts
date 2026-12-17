@@ -1338,7 +1338,7 @@ test('Vercel Firebase Backend: round timer auto-close, announcement timer preser
   assert.equal(ovClosed.rounds[0].status, 'CLOSED');
 });
 
-test('Vercel Firebase Backend: Quiet Mode 503 blocking, secrecy, override verification, rate limit, rotate revocation, and stop', async () => {
+test('Vercel Firebase Backend: Quiet Mode 503 blocking, secrecy, override verification, rotate revocation, and stop', async () => {
   const store = createMemoryStore();
   const app = createVercelApp({
     store,
@@ -1466,24 +1466,14 @@ test('Vercel Firebase Backend: Quiet Mode 503 blocking, secrecy, override verifi
     startJson.quiet_override_code
   );
 
-  for (let i = 0; i < 6; i += 1) {
-    const bad = await app.fetch(
-      new Request('http://localhost/api/quiet/override', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.10' },
-        body: JSON.stringify({ code: 'WRONG-CODE' }),
-      })
-    );
-    assert.equal(bad.status, 403);
-  }
-  const limited = await app.fetch(
+  const badOverride = await app.fetch(
     new Request('http://localhost/api/quiet/override', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '203.0.113.10' },
       body: JSON.stringify({ code: 'WRONG-CODE' }),
     })
   );
-  assert.equal(limited.status, 429);
+  assert.equal(badOverride.status, 403);
 
   const okOverride = await app.fetch(
     new Request('http://localhost/api/quiet/override', {
@@ -3008,6 +2998,41 @@ test('Vercel Supabase Backend: bulk team creation accepts optional per-team or d
       })
     );
     assert.equal(login.status, 200);
+  }
+});
+
+test('Vercel optimizations: 2s public cache, Server-Timing headers, and verifyDummyPassword matches PASSWORD_HASH_ALGO', async () => {
+  const store = createMemoryStore();
+  const app = createVercelApp({
+    store,
+    sessionSecret: 'vercel-opt-secret-32-chars-minimum!!',
+    superAdminPassword: 'super-admin-password-123',
+  });
+
+  const pubRes = await app.fetch(new Request('http://localhost/api/market/public'));
+  assert.equal(pubRes.status, 200);
+  assert.equal(pubRes.headers.get('cache-control'), 'public, s-maxage=2');
+  const timing = pubRes.headers.get('server-timing') ?? '';
+  assert.match(timing, /total;dur=/);
+
+  const statusRes = await app.fetch(new Request('http://localhost/api/admin/status'));
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.headers.get('cache-control'), 'no-store, no-cache, must-revalidate, private');
+  assert.match(statusRes.headers.get('server-timing') ?? '', /total;dur=/);
+
+  const { verifyDummyPassword, getActivePasswordHashAlgo } = await import('./lib/crypto.js');
+  const prevAlgo = process.env.PASSWORD_HASH_ALGO;
+  try {
+    process.env.PASSWORD_HASH_ALGO = 'pbkdf2';
+    assert.equal(getActivePasswordHashAlgo(), 'pbkdf2_sha256');
+    await verifyDummyPassword('non-existent-team-pass');
+
+    process.env.PASSWORD_HASH_ALGO = 'scrypt';
+    assert.equal(getActivePasswordHashAlgo(), 'scrypt');
+    await verifyDummyPassword('non-existent-team-pass');
+  } finally {
+    if (prevAlgo === undefined) delete process.env.PASSWORD_HASH_ALGO;
+    else process.env.PASSWORD_HASH_ALGO = prevAlgo;
   }
 });
 

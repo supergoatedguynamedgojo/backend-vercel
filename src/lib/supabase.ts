@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg, { type Pool, type PoolConfig } from 'pg';
+import { attachDatabasePool } from '@vercel/functions';
+import { addDbTiming, nowMs } from './timing.js';
 
 const { Pool: PgPool } = pg;
 
@@ -364,13 +366,19 @@ export function createPgExecutor(pool: Pool): PgExecutor {
       text: string,
       params?: unknown[]
     ): Promise<PgQueryResult<T>> {
-      const res = await pool.query(text, params);
-      return {
-        rows: (res.rows ?? []) as T[],
-        rowCount: res.rowCount ?? null,
-      };
+      const t0 = nowMs();
+      try {
+        const res = await pool.query(text, params);
+        return {
+          rows: (res.rows ?? []) as T[],
+          rowCount: res.rowCount ?? null,
+        };
+      } finally {
+        addDbTiming(nowMs() - t0);
+      }
     },
     async withTransaction<T>(fn: (tx: PgQueryClient) => Promise<T>): Promise<T> {
+      const t0 = nowMs();
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -394,10 +402,16 @@ export function createPgExecutor(pool: Pool): PgExecutor {
         throw err;
       } finally {
         client.release();
+        addDbTiming(nowMs() - t0);
       }
     },
     async exec(sql: string): Promise<void> {
-      await pool.query(sql);
+      const t0 = nowMs();
+      try {
+        await pool.query(sql);
+      } finally {
+        addDbTiming(nowMs() - t0);
+      }
     },
   };
 }
@@ -423,35 +437,50 @@ export function createPgliteExecutor(db: {
       text: string,
       params?: unknown[]
     ): Promise<PgQueryResult<T>> {
-      const res = await db.query<T>(text, params);
-      return {
-        rows: res.rows ?? [],
-        rowCount: typeof res.affectedRows === 'number' ? res.affectedRows : res.rows.length,
-      };
+      const t0 = nowMs();
+      try {
+        const res = await db.query<T>(text, params);
+        return {
+          rows: res.rows ?? [],
+          rowCount: typeof res.affectedRows === 'number' ? res.affectedRows : res.rows.length,
+        };
+      } finally {
+        addDbTiming(nowMs() - t0);
+      }
     },
     async withTransaction<T>(fn: (tx: PgQueryClient) => Promise<T>): Promise<T> {
-      return db.transaction(async (tx) => {
-        const txClient: PgQueryClient = {
-          async query<R = Record<string, unknown>>(text: string, params?: unknown[]) {
-            const res = await tx.query<R>(text, params);
-            return {
-              rows: res.rows ?? [],
-              rowCount: typeof res.affectedRows === 'number' ? res.affectedRows : res.rows.length,
-            };
-          },
-          ...(typeof tx.exec === 'function'
-            ? {
-                async exec(sql: string): Promise<void> {
-                  await tx.exec!(sql);
-                },
-              }
-            : {}),
-        };
-        return fn(txClient);
-      });
+      const t0 = nowMs();
+      try {
+        return await db.transaction(async (tx) => {
+          const txClient: PgQueryClient = {
+            async query<R = Record<string, unknown>>(text: string, params?: unknown[]) {
+              const res = await tx.query<R>(text, params);
+              return {
+                rows: res.rows ?? [],
+                rowCount: typeof res.affectedRows === 'number' ? res.affectedRows : res.rows.length,
+              };
+            },
+            ...(typeof tx.exec === 'function'
+              ? {
+                  async exec(sql: string): Promise<void> {
+                    await tx.exec!(sql);
+                  },
+                }
+              : {}),
+          };
+          return fn(txClient);
+        });
+      } finally {
+        addDbTiming(nowMs() - t0);
+      }
     },
     async exec(sql: string): Promise<void> {
-      await db.exec(sql);
+      const t0 = nowMs();
+      try {
+        await db.exec(sql);
+      } finally {
+        addDbTiming(nowMs() - t0);
+      }
     },
   };
 }
@@ -461,6 +490,7 @@ export function getSupabasePool(): Pool {
   loadLocalEnvFiles();
   const config = resolveSupabaseConfig();
   const pool = new PgPool(buildPgPoolConfig(config));
+  attachDatabasePool(pool);
   pool.on('error', (err) => {
     console.error('Supabase pool background error:', err.message);
   });
