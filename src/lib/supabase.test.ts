@@ -11,47 +11,57 @@ import {
   resolveSupabaseConfig,
 } from './supabase.js';
 
-test('resolveSupabaseConfig: prefers SUPABASE_DB_URL and auto-enables TLS on Supabase pooler hosts', () => {
+test('resolveSupabaseConfig: uses only DB_URL and auto-enables TLS on Neon/managed hosts', () => {
   const cfg = resolveSupabaseConfig({
-    SUPABASE_DB_URL:
-      'postgresql://postgres.projref:secretpass@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?pgbouncer=true',
+    DB_URL:
+      'postgresql://neondb_owner:secretpass@ep-example-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require',
     DATABASE_URL: 'postgresql://local:local@127.0.0.1:5432/other',
   });
 
   assert.equal(cfg.ssl, true);
   assert.equal(cfg.sslRejectUnauthorized, false);
   assert.equal(cfg.poolMax, 3);
-  assert.ok(cfg.connectionString.includes('aws-0-ap-south-1.pooler.supabase.com:6543'));
-  assert.ok(cfg.connectionString.includes('pgbouncer=true'));
+  assert.ok(cfg.connectionString.includes('ep-example-pooler.c-5.ap-southeast-1.aws.neon.tech'));
+  assert.equal(cfg.connectionString.includes('sslmode='), false);
+  assert.ok(cfg.connectionString.includes('channel_binding=require'));
 
   const poolCfg = buildPgPoolConfig(cfg);
   assert.deepEqual(poolCfg.ssl, { rejectUnauthorized: false });
   assert.equal(poolCfg.max, 3);
   assert.equal('statement_timeout' in poolCfg, false);
   assert.equal(poolCfg.query_timeout, 10_000);
+
+  // Legacy DB env vars are ignored when DB_URL is not set
+  assert.throws(
+    () =>
+      resolveSupabaseConfig({
+        SUPABASE_DB_URL: 'postgresql://user:pass@127.0.0.1:5432/db',
+        DATABASE_URL: 'postgresql://user:pass@127.0.0.1:5432/db',
+        POSTGRES_URL: 'postgresql://user:pass@127.0.0.1:5432/db',
+        SUPABASE_POSTGRES_URL: 'postgresql://user:pass@127.0.0.1:5432/db',
+      }),
+    (err: unknown) => err instanceof Error && /DB_URL/.test(err.message)
+  );
 });
 
-test('resolveSupabaseConfig: strips sslmode query param and respects explicit SSL overrides', () => {
-  const withSslMode = resolveSupabaseConfig({
-    DATABASE_URL: 'postgres://user:my-secret-pw@db.customhost.internal:5432/app?sslmode=require',
-    SUPABASE_POOL_MAX: '5',
-    SUPABASE_SSL_REJECT_UNAUTHORIZED: 'true',
+test('resolveSupabaseConfig: handles sslmode variants in DB_URL and loopback hosts', () => {
+  const verifyFull = resolveSupabaseConfig({
+    DB_URL: 'postgres://user:my-secret-pw@db.customhost.internal:5432/app?sslmode=verify-full',
   });
 
-  assert.equal(withSslMode.ssl, true);
-  assert.equal(withSslMode.sslRejectUnauthorized, true);
-  assert.equal(withSslMode.poolMax, 5);
-  assert.equal(withSslMode.connectionString.includes('sslmode='), false);
+  assert.equal(verifyFull.ssl, true);
+  assert.equal(verifyFull.sslRejectUnauthorized, true);
+  assert.equal(verifyFull.poolMax, 3);
+  assert.equal(verifyFull.connectionString.includes('sslmode='), false);
 
   const localCfg = resolveSupabaseConfig({
-    SUPABASE_DB_URL: 'postgresql://postgres:postgres@127.0.0.1:5432/stock_shocks',
+    DB_URL: 'postgresql://postgres:postgres@127.0.0.1:5432/stock_shocks',
   });
   assert.equal(localCfg.ssl, false);
   assert.equal(buildPgPoolConfig(localCfg).ssl, undefined);
 
   const forcedOff = resolveSupabaseConfig({
-    SUPABASE_DB_URL: 'postgresql://postgres.abc:pass@aws-0-us-east-1.pooler.supabase.com:6543/postgres',
-    SUPABASE_SSL: 'false',
+    DB_URL: 'postgresql://neondb_owner:pass@ep-example.neon.tech/neondb?sslmode=disable',
   });
   assert.equal(forcedOff.ssl, false);
 });
@@ -59,17 +69,17 @@ test('resolveSupabaseConfig: strips sslmode query param and respects explicit SS
 test('resolveSupabaseConfig & redactConnectionString: never leak passwords in errors or redacted URIs', () => {
   assert.throws(
     () => resolveSupabaseConfig({}),
-    (err: unknown) => err instanceof Error && /SUPABASE_DB_URL/.test(err.message)
+    (err: unknown) => err instanceof Error && /DB_URL/.test(err.message)
   );
 
   assert.throws(
     () =>
       resolveSupabaseConfig({
-        SUPABASE_DB_URL: 'https://projref.supabase.co',
+        DB_URL: 'https://example.neon.tech',
       }),
     (err: unknown) => {
       assert.ok(err instanceof Error);
-      assert.match(err.message, /Transaction pooler/i);
+      assert.match(err.message, /DB_URL/);
       assert.match(err.message, /postgres:\/\//i);
       return true;
     }
@@ -78,8 +88,8 @@ test('resolveSupabaseConfig & redactConnectionString: never leak passwords in er
   assert.throws(
     () =>
       resolveSupabaseConfig({
-        SUPABASE_DB_URL:
-          'postgresql://postgres.projref:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:6543/postgres',
+        DB_URL:
+          'postgresql://neondb_owner:[YOUR-PASSWORD]@ep-example.neon.tech/neondb?sslmode=require',
       }),
     (err: unknown) => err instanceof Error && /\[YOUR-PASSWORD\]/.test(err.message)
   );
@@ -87,7 +97,7 @@ test('resolveSupabaseConfig & redactConnectionString: never leak passwords in er
   assert.throws(
     () =>
       resolveSupabaseConfig({
-        SUPABASE_DB_URL: 'http://user:TOP_SECRET_PASSWORD@bad.host/db',
+        DB_URL: 'http://user:TOP_SECRET_PASSWORD@bad.host/db',
       }),
     (err: unknown) => {
       assert.ok(err instanceof Error);
@@ -98,29 +108,29 @@ test('resolveSupabaseConfig & redactConnectionString: never leak passwords in er
   );
 
   const redacted = redactConnectionString(
-    'postgresql://adminuser:MY_SUPER_SECRET@aws-0-us-east-1.pooler.supabase.com:6543/postgres'
+    'postgresql://adminuser:MY_SUPER_SECRET@ep-example.neon.tech/neondb?sslmode=require'
   );
   assert.equal(redacted.includes('MY_SUPER_SECRET'), false);
   assert.equal(redacted.includes('adminuser'), false);
-  assert.ok(redacted.includes('aws-0-us-east-1.pooler.supabase.com:6543'));
+  assert.ok(redacted.includes('ep-example.neon.tech/neondb'));
 });
 
 test('parseEnvFileContent & loadLocalEnvFiles: preserves env precedence (shell > .env.local > .env)', () => {
   const parsed = parseEnvFileContent(
     [
-      '# Supabase configuration',
-      'SUPABASE_DB_URL="postgresql://postgres.ref:pw123@aws-0-ap-south-1.pooler.supabase.com:6543/postgres"',
+      '# Database configuration',
+      'DB_URL="postgresql://neondb_owner:pw123@ep-example.neon.tech/neondb?sslmode=require"',
       "export SESSION_SECRET='super-secret-value'",
-      'SUPABASE_POOL_MAX=4 # inline comment',
+      'PORT=3000 # inline comment',
     ].join('\r\n')
   );
 
   assert.equal(
-    parsed.SUPABASE_DB_URL,
-    'postgresql://postgres.ref:pw123@aws-0-ap-south-1.pooler.supabase.com:6543/postgres'
+    parsed.DB_URL,
+    'postgresql://neondb_owner:pw123@ep-example.neon.tech/neondb?sslmode=require'
   );
   assert.equal(parsed.SESSION_SECRET, 'super-secret-value');
-  assert.equal(parsed.SUPABASE_POOL_MAX, '4');
+  assert.equal(parsed.PORT, '3000');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ace-supa-env-'));
   const prevA = process.env.ACE_SUPA_A;

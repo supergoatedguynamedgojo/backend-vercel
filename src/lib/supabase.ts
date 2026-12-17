@@ -33,12 +33,7 @@ export interface SupabasePoolConfig {
   sslRejectUnauthorized: boolean;
 }
 
-const SUPABASE_URL_ENV_KEYS = [
-  'SUPABASE_DB_URL',
-  'DATABASE_URL',
-  'POSTGRES_URL',
-  'SUPABASE_POSTGRES_URL',
-] as const;
+const DB_URL_ENV_KEY = 'DB_URL';
 
 let localEnvLoaded = false;
 let cachedPool: Pool | null = null;
@@ -56,27 +51,6 @@ function cleanEnv(value: string | undefined): string | undefined {
     trimmed = trimmed.slice(1, -1).trim();
   }
   return trimmed || undefined;
-}
-
-function parseOptionalBool(value: string | undefined): boolean | undefined {
-  const cleaned = cleanEnv(value)?.toLowerCase();
-  if (!cleaned) return undefined;
-  if (cleaned === 'true' || cleaned === '1' || cleaned === 'yes' || cleaned === 'on') return true;
-  if (cleaned === 'false' || cleaned === '0' || cleaned === 'no' || cleaned === 'off') return false;
-  return undefined;
-}
-
-function parseIntEnv(
-  value: string | undefined,
-  fallback: number,
-  min = 1,
-  max = 60_000
-): number {
-  const cleaned = cleanEnv(value);
-  if (!cleaned) return fallback;
-  const parsed = Number(cleaned);
-  if (!Number.isInteger(parsed) || parsed < min || parsed > max) return fallback;
-  return parsed;
 }
 
 /**
@@ -252,22 +226,13 @@ function isLoopbackHost(hostname: string): boolean {
 export function resolveSupabaseConfig(
   env: Record<string, string | undefined> = process.env
 ): SupabasePoolConfig {
-  let sourceKey: string | undefined;
-  let rawUrl: string | undefined;
-  for (const key of SUPABASE_URL_ENV_KEYS) {
-    const candidate = cleanEnv(env[key]);
-    if (candidate) {
-      sourceKey = key;
-      rawUrl = candidate;
-      break;
-    }
-  }
+  const sourceKey = DB_URL_ENV_KEY;
+  const rawUrl = cleanEnv(env[sourceKey]);
 
-  if (!rawUrl || !sourceKey) {
+  if (!rawUrl) {
     throw new Error(
-      'Supabase PostgreSQL connection string is not configured. Set SUPABASE_DB_URL ' +
-        '(or DATABASE_URL) using your Supabase Transaction Pooler URI (port 6543) in ' +
-        'backend-vercel/.env.local or Vercel Project Settings -> Environment Variables.'
+      'PostgreSQL connection string is not configured. Set DB_URL in ' +
+        '.env.local or Vercel Project Settings -> Environment Variables.'
     );
   }
 
@@ -276,17 +241,15 @@ export function resolveSupabaseConfig(
     parsedUrl = new URL(rawUrl);
   } catch {
     throw new Error(
-      `${sourceKey} is not a valid PostgreSQL connection URI. Expected postgresql://user:pass@host:6543/postgres`
+      `${sourceKey} is not a valid PostgreSQL connection URI. Expected postgresql://user:pass@host/dbname?sslmode=require`
     );
   }
 
   if (parsedUrl.protocol !== 'postgres:' && parsedUrl.protocol !== 'postgresql:') {
     if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
       throw new Error(
-        `${sourceKey} must use postgres:// or postgresql:// scheme (found ${parsedUrl.protocol}// — ` +
-          `that is the Supabase Project HTTPS URL, not a PostgreSQL connection string). ` +
-          `In Supabase Dashboard, go to Connect -> Connection String -> Transaction pooler (port 6543) ` +
-          `and copy the postgresql://postgres.<project-ref>:[YOUR-PASSWORD]@aws-0-<region>.pooler.supabase.com:6543/postgres URI.`
+        `${sourceKey} must use postgres:// or postgresql:// scheme (found ${parsedUrl.protocol}//). ` +
+          `Copy a PostgreSQL connection string like postgresql://user:password@host/dbname?sslmode=require.`
       );
     }
     throw new Error(
@@ -304,22 +267,20 @@ export function resolveSupabaseConfig(
     parsedUrl.password === '%5BYOUR-PASSWORD%5D'
   ) {
     throw new Error(
-      `${sourceKey} still contains the [YOUR-PASSWORD] placeholder. Replace it with your Supabase database password ` +
+      `${sourceKey} still contains the [YOUR-PASSWORD] placeholder. Replace it with your database password ` +
         `(URL-encoded if it contains special characters like @, #, ?, /, or %).`
     );
   }
 
   const { cleanUrl, urlSslMode } = stripSslModeParam(rawUrl);
-  const explicitSsl =
-    parseOptionalBool(env.SUPABASE_SSL) ?? parseOptionalBool(env.DATABASE_SSL);
-  const explicitRejectUnauthorized =
-    parseOptionalBool(env.SUPABASE_SSL_REJECT_UNAUTHORIZED) ??
-    parseOptionalBool(env.DATABASE_SSL_REJECT_UNAUTHORIZED);
 
   const sslFromUrl =
     urlSslMode === 'disable'
       ? false
-      : urlSslMode === 'require' || urlSslMode === 'verify-ca' || urlSslMode === 'verify-full'
+      : urlSslMode === 'no-verify' ||
+        urlSslMode === 'require' ||
+        urlSslMode === 'verify-ca' ||
+        urlSslMode === 'verify-full'
       ? true
       : undefined;
 
@@ -327,16 +288,15 @@ export function resolveSupabaseConfig(
     ? false
     : isRemoteManagedPgHost(parsedUrl.hostname);
 
-  const ssl = explicitSsl ?? sslFromUrl ?? defaultSsl;
-  const sslRejectUnauthorized =
-    explicitRejectUnauthorized ?? (urlSslMode === 'verify-full');
+  const ssl = sslFromUrl ?? defaultSsl;
+  const sslRejectUnauthorized = urlSslMode === 'verify-full';
 
   return {
     connectionString: cleanUrl,
-    poolMax: parseIntEnv(env.SUPABASE_POOL_MAX ?? env.PG_POOL_MAX, 3, 1, 25),
-    idleTimeoutMs: parseIntEnv(env.SUPABASE_IDLE_TIMEOUT_MS, 10_000, 500, 60_000),
-    connectionTimeoutMs: parseIntEnv(env.SUPABASE_CONNECT_TIMEOUT_MS, 5_000, 500, 30_000),
-    statementTimeoutMs: parseIntEnv(env.SUPABASE_STATEMENT_TIMEOUT_MS, 8_000, 500, 30_000),
+    poolMax: 3,
+    idleTimeoutMs: 10_000,
+    connectionTimeoutMs: 5_000,
+    statementTimeoutMs: 8_000,
     ssl,
     sslRejectUnauthorized,
   };
