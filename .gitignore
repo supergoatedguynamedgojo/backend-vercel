@@ -1,0 +1,114 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+.npm/
+.yarn/
+
+# Build outputs
+build/
+dist/
+frontend/dist/
+backend/dist/
+out/
+.next/
+.nuxt/
+.output/
+.turbo/
+.vercel/output/
+
+# Coverage and testing
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+
+# Environment variables and secrets
+.env*
+!.env.example
+!frontend/.env.example
+!backend/.env.example
+
+# Cloudflare / Wrangler
+.wrangler/
+.dev.vars
+.dev.vars.*
+wrangler.local.toml
+
+# Vercel
+.vercel/
+.now/
+
+# Netlify
+.netlify/
+
+# Deployment platforms
+.amplify/
+.serverless/
+.firebase/
+.deta/
+
+# Hosting and infrastructure caches
+.terraform/
+.terragrunt-cache/
+.serverless/
+.cache/
+.parcel-cache/
+.eslintcache
+.stylelintcache
+
+# Logs and debugging
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Runtime files
+*.pid
+*.seed
+*.pid.lock
+
+# Backend generated data
+backend/data/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDEs and editors
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*.sublime-workspace
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.old
+*.orig
+
+# TypeScript
+*.tsbuildinfo
+
+# Miscellaneous
+.DS_Store?
+
+# Package manager lock files
+pnpm-lock.yaml
+bun.lock
+bun.lockb
+package-lock.json
+npm-shrinkwrap.json
+yarn.lock
+
+# Other lock files (all directories)
+*.lock
+*.lockb
+database-management/dist-web/
