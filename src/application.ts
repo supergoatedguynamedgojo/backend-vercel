@@ -19,11 +19,6 @@ import {
   verifySessionToken,
 } from "./lib/crypto.js";
 import {
-  MAX_MIGRATION_IMPORT_BYTES,
-  migrationImportRequestSchema,
-  validateSnapshotIntegrity,
-} from "./lib/migration.js";
-import {
   DEFAULT_QUIET_MESSAGE,
   isMissingTableError,
   isRoundTimerExpired,
@@ -52,6 +47,26 @@ type Variables = {
 };
 
 const MAX_JSON_BYTES = 65_536;
+const MAX_MIGRATION_IMPORT_BYTES = 10 * 1024 * 1024;
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex++;
+        results[idx] = await fn(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
 
 const loginSchema = z
   .object({
@@ -1030,17 +1045,16 @@ export function createVercelApp(options: VercelAppOptions = {}) {
   });
 
   app.post("/api/auth/login", async (c) => {
-    const storeForQuiet = resolveStore();
-    const quietState = await storeForQuiet.getMarketState();
-    const quietResp = maybeBuildQuietModeResponse(c, quietState, getSecret());
+    const store = resolveStore();
+    let syncVersions = await store.getSyncVersions();
+    const quietResp = maybeBuildQuietModeResponse(c, syncVersions, getSecret());
     if (quietResp) return quietResp;
 
     const ip = getClientIp(c);
-    const ipLimit = await storeForQuiet.checkRateLimit(
-      `login:ip:${ip}`,
-      15,
-      60,
-    );
+    const [ipLimit, bodyRes] = await Promise.all([
+      store.checkRateLimit(`login:ip:${ip}`, 15, 60),
+      readSafeJson(c),
+    ]);
     if (!ipLimit.allowed) {
       c.header("Retry-After", String(ipLimit.retryAfterSeconds));
       return c.json(
@@ -1049,7 +1063,6 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       );
     }
 
-    const bodyRes = await readSafeJson(c);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -1060,11 +1073,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     }
 
     const teamCode = parsed.data.team_code.toUpperCase();
-    const codeLimit = await resolveStore().checkRateLimit(
-      `login:code:${teamCode}`,
-      8,
-      60,
-    );
+    const [codeLimit, team] = await Promise.all([
+      store.checkRateLimit(`login:code:${teamCode}`, 8, 60),
+      store.getTeamByCode(teamCode),
+    ]);
     if (!codeLimit.allowed) {
       c.header("Retry-After", String(codeLimit.retryAfterSeconds));
       return c.json(
@@ -1073,7 +1085,6 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       );
     }
 
-    const team = await resolveStore().getTeamByCode(teamCode);
     if (!team) {
       await verifyDummyPassword(parsed.data.password);
       return c.json({ error: "Invalid Team ID or password." }, 401);
@@ -1085,16 +1096,25 @@ export function createVercelApp(options: VercelAppOptions = {}) {
     }
 
     const sessionId = generateSessionId();
-    const store = resolveStore();
     await store.setTeamSession(team.id, sessionId);
 
     const token = signSessionToken(
       { sub: team.id, kind: "TEAM", sid: sessionId },
       getSecret(),
     );
-    await store.finalizeExpiredRoundIfNeeded();
+    if (
+      isRoundTimerExpired(
+        syncVersions.market_status ?? "CLOSED",
+        syncVersions.round_ends_at,
+      )
+    ) {
+      const closed = await store.finalizeExpiredRoundIfNeeded();
+      if (closed) {
+        invalidateMarketCaches();
+        syncVersions = await store.getSyncVersions();
+      }
+    }
     const refreshedTeam = { ...team, active_session_id: sessionId };
-    const syncVersions = await store.getSyncVersions();
     const state = await store.getParticipantState(
       refreshedTeam,
       syncVersions.market_ver,
@@ -1506,11 +1526,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
 
   app.post("/api/admin/login", async (c) => {
     const ip = getClientIp(c);
-    const limit = await resolveStore().checkRateLimit(
-      `admin:login:${ip}`,
-      10,
-      60,
-    );
+    const [limit, bodyRes] = await Promise.all([
+      resolveStore().checkRateLimit(`admin:login:${ip}`, 10, 60),
+      readSafeJson(c),
+    ]);
     if (!limit.allowed) {
       c.header("Retry-After", String(limit.retryAfterSeconds));
       return c.json(
@@ -1519,7 +1538,6 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       );
     }
 
-    const bodyRes = await readSafeJson(c);
     if (!bodyRes.ok) {
       return c.json({ error: bodyRes.error }, bodyRes.status);
     }
@@ -2343,8 +2361,10 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       }
 
       const passwordByCode = new Map<string, string>();
-      const prepared = await Promise.all(
-        parsed.data.teams.map(async (item) => {
+      const prepared = await mapWithConcurrency(
+        parsed.data.teams,
+        4,
+        async (item) => {
           const code = item.team_code.trim().toUpperCase();
           const password =
             item.password ??
@@ -2360,7 +2380,7 @@ export function createVercelApp(options: VercelAppOptions = {}) {
             starting_fund: roundCurrency(item.starting_fund ?? 10000),
             password_hash,
           };
-        }),
+        },
       );
 
       const res = await store.bulkCreateTeams({
@@ -2503,13 +2523,11 @@ export function createVercelApp(options: VercelAppOptions = {}) {
       }
       const found = await store.getTeamsByIds(parsed.data.team_ids);
       const pwById = new Map<number, string>();
-      const updates = await Promise.all(
-        found.map(async (t) => {
-          const password = generateReadablePassword(parsed.data.password_length);
-          pwById.set(t.id, password);
-          return { id: t.id, password_hash: await hashPassword(password) };
-        }),
-      );
+      const updates = await mapWithConcurrency(found, 4, async (t) => {
+        const password = generateReadablePassword(parsed.data.password_length);
+        pwById.set(t.id, password);
+        return { id: t.id, password_hash: await hashPassword(password) };
+      });
       const res = await store.bulkResetTeamPasswords(updates);
       for (const t of res.reset) participantCache.delete(t.id);
       if (res.reset.length > 0) adminOverviewCache.clear();
@@ -2783,6 +2801,8 @@ export function createVercelApp(options: VercelAppOptions = {}) {
         return c.json({ error: bodyRes.error }, bodyRes.status);
       }
 
+      const { migrationImportRequestSchema, validateSnapshotIntegrity } =
+        await import("./lib/migration.js");
       const parsed = migrationImportRequestSchema.safeParse(bodyRes.data);
       if (!parsed.success) {
         const issue = parsed.error.issues[0];

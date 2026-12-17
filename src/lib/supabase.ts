@@ -346,6 +346,7 @@ export function buildPgPoolConfig(config: SupabasePoolConfig): PoolConfig {
     max: config.poolMax,
     idleTimeoutMillis: config.idleTimeoutMs,
     connectionTimeoutMillis: config.connectionTimeoutMs,
+    allowExitOnIdle: process.env.VERCEL === '1',
     // Keep timeout client-side only: Supavisor Transaction Mode (port 6543) rejects
     // `statement_timeout` when `pg` sends it in the PostgreSQL StartupMessage packet.
     query_timeout: config.statementTimeoutMs + 2000,
@@ -381,6 +382,9 @@ export function createPgExecutor(pool: Pool): PgExecutor {
               rowCount: res.rowCount ?? null,
             };
           },
+          async exec(sql: string): Promise<void> {
+            await client.query(sql);
+          },
         };
         const out = await fn(txClient);
         await client.query('COMMIT');
@@ -410,6 +414,7 @@ export function createPgliteExecutor(db: {
         sql: string,
         params?: unknown[]
       ) => Promise<{ rows: R[]; affectedRows?: number }>;
+      exec?: (sql: string) => Promise<unknown>;
     }) => Promise<T>
   ) => Promise<T>;
 }): PgExecutor {
@@ -434,6 +439,13 @@ export function createPgliteExecutor(db: {
               rowCount: typeof res.affectedRows === 'number' ? res.affectedRows : res.rows.length,
             };
           },
+          ...(typeof tx.exec === 'function'
+            ? {
+                async exec(sql: string): Promise<void> {
+                  await tx.exec!(sql);
+                },
+              }
+            : {}),
         };
         return fn(txClient);
       });

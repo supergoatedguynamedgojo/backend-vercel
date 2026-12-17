@@ -6,7 +6,7 @@ loadLocalEnvFiles();
 
 const { default: app } = await import('./index.js');
 
-const PORT = Number(process.env.BACKEND_PORT || 8787);
+const PORT = Number(process.env.PORT || process.env.BACKEND_PORT || 3000);
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -58,8 +58,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Stock Shocks Vercel Hono + Supabase API listening on http://127.0.0.1:${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Stock Shocks Vercel Hono + Supabase API listening on http://0.0.0.0:${PORT}`);
 });
 
 const shutdown = () => {
